@@ -1,0 +1,57 @@
+{
+  "name": "trydro",
+  "version": "0.0.1",
+  "description": "Declarative Three.js scene graphs powered by Hydro's reactive renderer.",
+  "type": "module",
+  "license": "MIT",
+  "author": "Fabian Klingenberg",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "sideEffects": false,
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "build": "tsc",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "test": "npm run build && node --test",
+    "prepack": "npm run build"
+  },
+  "peerDependencies": {
+    "hydro-js": "^2.3.4",
+    "three": "^0.187.0"
+  },
+  "dependencies": {
+    "@types/three": "^0.187.0"
+  },
+  "devDependencies": {
+    "prettier": "^3.10.2",
+    "typescript": "^7.0.2"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Krutsch/trydro.git"
+  },
+  "keywords": [
+    "three.js",
+    "three",
+    "hydro-js",
+    "3d",
+    "declarative",
+    "reactive"
+  ],
+  "bugs": {
+    "url": "https://github.com/Krutsch/trydro/issues"
+  },
+  "homepage": "https://github.com/Krutsch/trydro#readme"
+}
