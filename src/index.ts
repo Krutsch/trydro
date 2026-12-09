@@ -1,14 +1,22 @@
 import { createRenderer, type RendererHost } from "hydro-js/renderer";
 import {
   BufferGeometry,
+  Color,
   Euler,
   type EulerOrder,
   Group,
+  Layers,
+  Line,
   Material,
+  Matrix3,
+  Matrix4,
   Mesh,
-  MeshBasicMaterial,
   Object3D,
+  Points,
+  Quaternion,
+  Vector2,
   Vector3,
+  Vector4,
 } from "three";
 
 export type Catalogue = Readonly<Record<string, () => Object3D>>;
@@ -24,6 +32,132 @@ type ObjectHost = RendererHost<Object3D, Object3D, Object3D, Object3D>;
 export type ThreeRenderer = ReturnType<
   typeof createRenderer<Object3D, Object3D, Object3D, Object3D>
 >;
+
+const projectionProps = new Set([
+  "fov",
+  "aspect",
+  "near",
+  "far",
+  "left",
+  "right",
+  "top",
+  "bottom",
+  "zoom",
+  "filmGauge",
+  "filmOffset",
+]);
+
+function setLayers(target: Layers, value: unknown, name: string) {
+  if (value instanceof Layers) target.mask = value.mask;
+  else if (
+    typeof value === "number" &&
+    Number.isInteger(value) &&
+    value >= -0x8000_0000 &&
+    value <= 0xffff_ffff
+  )
+    target.mask = value;
+  else
+    throw new TypeError(
+      `${name} must be a Three.js Layers instance or a bit mask`,
+    );
+}
+
+type MathValue =
+  Color | Euler | Matrix3 | Matrix4 | Quaternion | Vector2 | Vector3 | Vector4;
+
+function isMathValue(value: unknown): value is MathValue {
+  return (
+    value instanceof Color ||
+    value instanceof Euler ||
+    value instanceof Matrix3 ||
+    value instanceof Matrix4 ||
+    value instanceof Quaternion ||
+    value instanceof Vector2 ||
+    value instanceof Vector3 ||
+    value instanceof Vector4
+  );
+}
+
+function isNumberArray(value: unknown, length: number): value is number[] {
+  return (
+    Array.isArray(value) &&
+    value.length === length &&
+    Array.from(value).every((entry: unknown) => typeof entry === "number")
+  );
+}
+
+function isRotation(value: unknown): value is Rotation {
+  return (
+    value instanceof Euler ||
+    (Array.isArray(value) &&
+      (value.length === 3 || value.length === 4) &&
+      Array.from(value.slice(0, 3)).every(
+        (entry: unknown) => typeof entry === "number",
+      ) &&
+      (value[3] === undefined ||
+        ["XYZ", "YZX", "ZXY", "XZY", "YXZ", "ZYX"].includes(value[3])))
+  );
+}
+
+function setMathValue(target: MathValue, value: unknown, name: string) {
+  if (target instanceof Color) {
+    if (
+      value instanceof Color ||
+      typeof value === "string" ||
+      typeof value === "number"
+    ) {
+      target.set(value);
+      return;
+    }
+    if (isNumberArray(value, 3)) {
+      target.fromArray(value);
+      return;
+    }
+  } else if (target instanceof Euler) {
+    if (isRotation(value)) {
+      setRotation(target, value);
+      return;
+    }
+  } else {
+    if (
+      isMathValue(value) &&
+      !(value instanceof Color) &&
+      !(value instanceof Euler) &&
+      value.constructor === target.constructor
+    ) {
+      const array =
+        value instanceof Matrix3 || value instanceof Matrix4
+          ? value.elements
+          : value.toArray();
+      target.fromArray(array);
+      return;
+    }
+    if (
+      typeof value === "number" &&
+      (target instanceof Vector2 ||
+        target instanceof Vector3 ||
+        target instanceof Vector4)
+    ) {
+      target.setScalar(value);
+      return;
+    }
+    const length =
+      target instanceof Matrix4
+        ? 16
+        : target instanceof Matrix3
+          ? 9
+          : target instanceof Vector2
+            ? 2
+            : target instanceof Vector3
+              ? 3
+              : 4;
+    if (isNumberArray(value, length)) {
+      target.fromArray(value);
+      return;
+    }
+  }
+  throw new TypeError(`Invalid Three.js math value for prop: ${name}`);
+}
 
 function setVector(
   target: Vector3,
@@ -47,42 +181,130 @@ function setRotation(target: Euler, value: Rotation | undefined) {
  * factories; props are applied with Three's own setters and never touch the DOM.
  */
 export function createThreeHost(extra: Catalogue = {}): ObjectHost {
-  // Meshes are born with a shared placeholder so `geometry`/`material` props
-  // replace it without a throwaway BufferGeometry and material per mesh.
-  const geometry = new BufferGeometry();
-  const material = new MeshBasicMaterial();
   const catalogue: Catalogue = {
     object3d: () => new Object3D(),
     group: () => new Group(),
-    mesh: () => new Mesh(geometry, material),
+    mesh: () => new Mesh(),
     ...extra,
   };
-  const defaults = new WeakMap<Object3D, Map<string, unknown>>();
+  const propsByNode = new WeakMap<
+    Object3D,
+    Map<string, { value: unknown; snapshots: Map<object, unknown> }>
+  >();
 
-  function setProp(node: Object3D, name: string, next: unknown) {
-    if (!(name in node)) throw new TypeError(`Unknown Three.js prop: ${name}`);
-    let original = defaults.get(node);
-    const reset = next === undefined;
-    if (reset) {
-      if (!original?.has(name)) return;
-      next = original.get(name);
-    } else {
-      if (!original) {
-        original = new Map();
-        defaults.set(node, original);
+  function resolveOwner(
+    node: Object3D,
+    path: string[],
+    name: string,
+    allowMissing: boolean,
+  ) {
+    let owner: object = node;
+    for (const part of path.slice(0, -1)) {
+      if (!(part in owner)) {
+        if (allowMissing) return;
+        throw new TypeError(`Unknown Three.js prop path: ${name}`);
       }
-      if (!original.has(name)) original.set(name, Reflect.get(node, name));
+      const value: unknown = Reflect.get(owner, part);
+      if (
+        (typeof value !== "object" || value === null) &&
+        typeof value !== "function"
+      ) {
+        if (allowMissing) return;
+        throw new TypeError(`Cannot resolve Three.js prop path: ${name}`);
+      }
+      owner = value;
     }
-    if (!Reflect.set(node, name, next))
+    if (!(path.at(-1)! in owner)) {
+      if (allowMissing) return;
+      throw new TypeError(`Unknown Three.js prop: ${name}`);
+    }
+    return owner;
+  }
+
+  function setProp(
+    node: Object3D,
+    name: string,
+    next: unknown,
+    replay = false,
+  ) {
+    const path = name.split(".");
+    if (
+      path.some((part) =>
+        ["", "__proto__", "prototype", "constructor"].includes(part),
+      )
+    )
+      throw new TypeError(`Invalid Three.js prop path: ${name}`);
+
+    let props = propsByNode.get(node);
+    const state = props?.get(name);
+    const key = path.at(-1)!;
+    if (next === undefined) {
+      if (!state) return;
+      for (const [owner, value] of state.snapshots)
+        setValue(owner, key, value, name);
+      props?.delete(name);
+    } else {
+      const owner = resolveOwner(node, path, name, state !== undefined);
+      if (!owner) {
+        if (state) state.value = next;
+        return;
+      }
+
+      const snapshots = state?.snapshots ?? new Map<object, unknown>();
+      if (!snapshots.has(owner)) {
+        const target: unknown = Reflect.get(owner, key);
+        snapshots.set(
+          owner,
+          isMathValue(target)
+            ? target.clone()
+            : target instanceof Layers
+              ? target.mask
+              : target,
+        );
+      }
+      setValue(owner, key, next, name);
+      if (!props) {
+        props = new Map();
+        propsByNode.set(node, props);
+      }
+      props.set(name, { value: next, snapshots });
+    }
+
+    if (replay || !props) return;
+    const prefix = `${name}.`;
+    const descendants = [...props]
+      .filter(([child]) => child.startsWith(prefix))
+      .sort(([first], [second]) => first.length - second.length);
+    for (const [child, state] of descendants)
+      setProp(node, child, state.value, true);
+  }
+
+  function setValue(owner: object, key: string, value: unknown, name: string) {
+    const target: unknown = Reflect.get(owner, key);
+    if (isMathValue(target)) setMathValue(target, value, name);
+    else if (target instanceof Layers) setLayers(target, value, name);
+    else if (!Reflect.set(owner, key, value))
       throw new TypeError(`Three.js prop is not writable: ${name}`);
-    if (reset) original?.delete(name);
+
+    // Cameras cache their projection; Threlte and TresJS refresh it the same way.
+    if (
+      projectionProps.has(key) &&
+      "updateProjectionMatrix" in owner &&
+      typeof owner.updateProjectionMatrix === "function"
+    )
+      owner.updateProjectionMatrix();
   }
 
   return {
     createElement(tag) {
       const create = Object.hasOwn(catalogue, tag) ? catalogue[tag] : undefined;
       if (!create) throw new TypeError(`Unknown Three.js element: <${tag}>`);
-      return create();
+      const node = create();
+      if (!(node instanceof Object3D))
+        throw new TypeError(
+          `Three.js element <${tag}> must create an Object3D`,
+        );
+      return node;
     },
     createText() {
       throw new TypeError("Three.js scenes cannot contain text");
@@ -135,9 +357,13 @@ export function createThreeHost(extra: Catalogue = {}): ObjectHost {
           return;
         case "geometry":
         case "material": {
-          if (!(node instanceof Mesh))
+          if (
+            !(node instanceof Mesh) &&
+            !(node instanceof Line) &&
+            !(node instanceof Points)
+          )
             throw new TypeError(
-              `Three.js prop "${name}" is only valid on a mesh`,
+              `Three.js prop "${name}" is only valid on a mesh, line, or points`,
             );
           if (name === "geometry") {
             if (next != null && !(next instanceof BufferGeometry))
@@ -172,3 +398,12 @@ export function createThreeHost(extra: Catalogue = {}): ObjectHost {
 export function createThreeRenderer(extra?: Catalogue): ThreeRenderer {
   return createRenderer(createThreeHost(extra));
 }
+
+export {
+  createThreeCanvas,
+  disposeThreeResources,
+  type ThreeCanvasApplication,
+  type ThreeCanvasOptions,
+  type ThreeCanvasRenderer,
+  type ThreePointerEvent,
+} from "./application.js";

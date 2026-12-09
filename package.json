@@ -1,6 +1,6 @@
 {
   "name": "trydro",
-  "version": "0.0.1",
+  "version": "1.0.0",
   "description": "Declarative Three.js scene graphs powered by Hydro's reactive renderer.",
   "type": "module",
   "license": "MIT",
