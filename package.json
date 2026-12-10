@@ -1,6 +1,6 @@
 {
   "name": "trydro",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Declarative Three.js scene graphs powered by Hydro's reactive renderer.",
   "type": "module",
   "license": "MIT",
@@ -24,7 +24,7 @@
     "build": "tsc",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
-    "test": "npm run build && node --test",
+    "test": "npm run build && tsc --ignoreConfig --noEmit --strict --skipLibCheck --target esnext --module NodeNext --moduleResolution NodeNext type-tests.ts && node --test",
     "prepack": "npm run build"
   },
   "peerDependencies": {

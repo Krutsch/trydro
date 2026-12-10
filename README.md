@@ -28,6 +28,8 @@ const camera = new PerspectiveCamera(45, 1, 0.1, 100);
 camera.position.z = 4;
 const renderer = new WebGLRenderer();
 renderer.setSize(320, 320);
+renderer.domElement.setAttribute("role", "img");
+renderer.domElement.setAttribute("aria-label", "A blue 3D cube");
 document.body.append(renderer.domElement);
 
 const geometry = new BoxGeometry();
@@ -51,13 +53,30 @@ When tearing down the scene, stop the animation loop and call `unmount()` to det
 
 ## API
 
-- `createThreeRenderer(catalogue?)` returns Hydro's `h`, `bind`, `block`, and `mount`. Use `h` within a mount or block builder. Bindings update properties in a microtask; `block` replaces a branch while preserving sibling order.
+- `createThreeRenderer(catalogue?)` returns Hydro's `h`, `bind`, `block`, and `mount`. `h` infers the tag and prop types from the catalogue; use it within a mount or block builder. Bindings update properties in a microtask; `block` replaces a branch while preserving sibling order.
 - `createThreeHost(catalogue?)` returns the Three.js host for direct use with `createRenderer` from `hydro-js/renderer`.
-- `createThreeCanvas(options)` is an optional browser helper. It appends a supplied renderer's canvas, awaits WebGPU initialization, handles resize/DPR, runs frame callbacks and raycast-based pointer callbacks, and returns an async cleanup handle.
+- `createThreeCanvas(options)` is an optional browser helper. It appends a supplied renderer's canvas, awaits WebGPU initialization, handles resize/DPR, supports continuous or demand rendering, controls, frame callbacks, raycast-based pointer callbacks (with optional frame-coalesced pointer moves), and canvas accessibility attributes, then returns an async cleanup handle.
+- `createThreeOffscreen(options)` configures an `OffscreenCanvas` renderer with explicit dimensions and pixel ratio. Its handle exposes `resize()`, `invalidate()`, and async cleanup without DOM or event handling.
 - `disposeThreeResources(resources)` disposes only the explicitly supplied resources (deduplicated); it never walks objects or guesses ownership.
-- `Catalogue`, `Transform`, and `ThreeRenderer` are available as type exports.
+- `loadThreeAsset(loader, url, options?)` wraps Three.js `loadAsync` loaders with progress and abort-result handling. `setThreeInstanceTransform(mesh, index, transform)` updates one `InstancedMesh` transform and marks its matrix buffer dirty.
+- `Catalogue`, `ThreeProps`, `Transform`, `ThreeRenderer`, and the canvas/loader/instance helper types are available as type exports.
 
-The built-in tags are `object3d`, `group`, and `mesh`. Add or override tags by passing a catalogue of zero-argument factories that each return a fresh `Object3D`. For example, `createThreeRenderer({ light: () => new AmbientLight(0xffffff, 0.8) })` makes `"light"` available to `h`.
+The built-in tags are `object3d`, `group`, and `mesh`. Add or override tags by passing a catalogue of zero-argument factories that each return a fresh `Object3D`, `BufferGeometry`, or `Material`. Factory return types infer both valid tags and their props:
+
+```ts
+const ui = createThreeRenderer({
+  light: () => new AmbientLight(0xffffff, 0.8),
+  boxGeometry: () => new BoxGeometry(2, 2, 2),
+  surface: () => new MeshStandardMaterial(),
+});
+
+ui.h("light", { color: "royalblue", intensity: 1.2 });
+ui.h("boxGeometry", { attach: "geometry" });
+```
+
+Non-`Object3D` catalogue nodes must be nested under an `Object3D` and specify `attach`. Geometry attaches to `geometry`; materials attach to `material` or to a material slot such as `material.0`. Attachment paths must already exist and be writable. Removing an attachment restores the previous value if that attachment still occupies the slot. A prop can override an attachment; clearing the override skips any saved attachments that have since been removed. If a new attachment fails while applying nested props or refreshing morph targets, Trydro restores the previous resource, nested prop values, and morph state.
+
+Factories must create a fresh node for each mounted node; resource props and attached resources remain caller-owned and are never disposed by Trydro. Reusing the same geometry or material in multiple meshes is supported, but mutations to explicitly shared resources are shared too.
 
 | Prop                   | Value                                                                                        |
 | ---------------------- | -------------------------------------------------------------------------------------------- |
@@ -83,37 +102,291 @@ Setting a bound `position`, `rotation`, `scale`, or `transform` prop to `undefin
 
 ### Optional browser application helper
 
+For an interactive scene, keep a native control available for the same action as the pointer interaction:
+
+```html
+<div id="app">
+  <button id="toggle-cube" type="button">Hide cube</button>
+  <button id="toggle-animation" type="button">Pause animation</button>
+</div>
+```
+
 ```js
 import { createThreeCanvas } from "trydro";
 
-const app = await createThreeCanvas({
-  container: document.querySelector("#app"),
-  renderer, // WebGLRenderer or WebGPURenderer (the helper awaits init())
-  scene,
-  camera,
-  onFrame: ({ delta, elapsed }) => {
-    // Update app-owned animation state; delta and elapsed are seconds.
-  },
-  onPointer: ({ nativeEvent, intersections }) => {
-    // Raycast hits are sorted nearest-first.
-  },
-});
+const container = document.querySelector("#app");
+const toggleButton = document.querySelector("#toggle-cube");
+const animationButton = document.querySelector("#toggle-animation");
+const cube = scene.children[0];
+const motionPreference = matchMedia("(prefers-reduced-motion: reduce)");
+let animationPaused = false;
+let app;
+const updateAnimationButton = () => {
+  if (motionPreference.matches) {
+    animationButton.textContent = "Animation paused by preference";
+    animationButton.disabled = true;
+  } else {
+    animationButton.disabled = false;
+    animationButton.textContent = animationPaused
+      ? "Resume animation"
+      : "Pause animation";
+  }
+};
+const toggleCube = () => {
+  cube.visible = !cube.visible;
+  toggleButton.textContent = cube.visible ? "Hide cube" : "Show cube";
+  app?.invalidate();
+};
+toggleButton.addEventListener("click", toggleCube);
+const toggleAnimation = () => {
+  animationPaused = !animationPaused;
+  updateAnimationButton();
+};
+animationButton.addEventListener("click", toggleAnimation);
+updateAnimationButton();
+
+const createApp = () =>
+  createThreeCanvas({
+    container,
+    renderer, // WebGLRenderer or WebGPURenderer (the helper awaits init())
+    scene,
+    camera,
+    accessibility: {
+      label: "3D scene",
+      description: "A blue cube. Use the Hide cube button to toggle it.",
+      role: "img",
+    },
+    renderMode: motionPreference.matches ? "demand" : "always",
+    onFrame: ({ delta }) => {
+      if (!motionPreference.matches && !animationPaused)
+        advanceAnimations(delta);
+    },
+    pointerMoveMode: "frame",
+    onPointer: ({ nativeEvent, intersections }) => {
+      if (nativeEvent.type === "click" && intersections[0]?.object === cube)
+        toggleCube();
+    },
+  });
+app = await createApp();
+
+let modeChange = Promise.resolve();
+const handleMotionPreferenceChange = () => {
+  updateAnimationButton();
+  modeChange = modeChange.then(async () => {
+    await app.dispose();
+    app = await createApp();
+  });
+};
+motionPreference.addEventListener("change", handleMotionPreferenceChange);
 
 // Later: stop rendering, detach the canvas, and release opted-in resources.
+motionPreference.removeEventListener("change", handleMotionPreferenceChange);
+toggleButton.removeEventListener("click", toggleCube);
+animationButton.removeEventListener("click", toggleAnimation);
+await modeChange;
 await app.dispose();
 ```
 
-Give the container its own layout dimensions. The helper sizes the canvas in CSS pixels and scales the drawing buffer by device pixel ratio, capped at 2 by default. Configure `maxPixelRatio` to change the cap. A `PerspectiveCamera` aspect ratio is updated automatically; other camera projection setup remains yours. `onPointer` receives `pointerdown`, `pointerup`, `pointermove`, `pointercancel`, and `click` events. It reports intersections but does not stop propagation or prevent the browser's default behavior.
+Give the container its own layout dimensions. The helper sizes the canvas in CSS pixels and scales the drawing buffer by device pixel ratio, capped at 2 by default. Configure `maxPixelRatio` to change the cap. The drawing buffer follows device pixel ratio changes even when the container's CSS size stays the same. A `PerspectiveCamera` aspect ratio is updated automatically; other camera projection setup remains yours. `onPointer` receives `pointerdown`, `pointerup`, `pointermove`, `pointercancel`, and `click` events. It reports intersections but does not stop propagation or prevent the browser's default behavior.
 
-The helper does not own the renderer by default. Set `disposeRenderer: true` to opt in, and pass an explicit `resources` iterable for resources it should dispose on teardown. Repeated `dispose()` calls return the same promise, and resource disposal waits for the animation loop to stop. Text nodes, declarative DOM events, loaders, controls, and constructor `args` are not provided; use catalogue factories for constructor arguments.
+The canvas label describes the scene; it does not expose individual scene objects or their actions. Keep interactive actions available through native HTML controls as in the example, and treat pointer callbacks as an additional input method. `pointerMoveMode: "frame"` coalesces pointer-move raycasts to the latest event per animation frame and flushes a pending move before down, up, cancel, or click events. The default `"immediate"` mode delivers every pointer move.
 
-### Findings and implementation priorities
+Set `renderMode: "demand"` to render only after initial setup, resize, pointer input, a control change, or an explicit `app.invalidate()`. Demand rendering requires `requestAnimationFrame`. The default `"always"` mode retains the continuous renderer animation loop. For nonessential animation, initialize `renderMode` from `matchMedia("(prefers-reduced-motion: reduce)").matches` and skip app-owned animation updates while that preference matches. If the preference changes while running, dispose and recreate the helper with the new mode; the renderer remains caller-owned unless `disposeRenderer` is enabled. Optional controls can expose `update(delta)`, `dispose()`, and `"change"` event methods; `update` runs before each rendered frame, while `disposeControls: true` opts into control cleanup.
 
-1. **Implemented: native math property semantics.** Other wrappers use setters/copying instead of replacing Three.js math references (see [R3F object properties](https://r3f.docs.pmnd.rs/api/objects)). Trydro now handles colors, quaternions, matrices, and other existing math properties, including restoring their original values.
-2. **Implemented: resource parity beyond meshes.** Catalogue-created lines and points now accept geometry/material updates and rebuild morph targets, without changing the existing caller-owned disposal policy. Invalid catalogue results fail explicitly.
-3. **Implemented: camera projection and layers.** Like Threlte and TresJS, camera projection props refresh the projection matrix. Like R3F, TresJS, and Angular Three, `layers` is written through its mask instead of replacing the `Layers` instance.
-4. **Next: typed props/catalogues and non-Object3D attachment.** Hydro exposes string tags and unknown-valued props; constructor inference and property-path typing need a deliberate public API. Material and geometry child nodes and reusable existing objects require clear ownership semantics. Preserve compatibility with direct `createThreeHost()` use.
-5. **Optional application layer: demand rendering, loaders, controls, instancing helpers, and accessibility.** The new canvas helper provides a basic continuous render loop and pointer raycasting; advanced scheduling and framework-style event propagation remain out of scope. Three.js objects such as cameras, lights, `InstancedMesh`, and `SkinnedMesh` can already be constructed with catalogue factories.
+Use the loader helper with any Three.js loader that implements `loadAsync`:
+
+```ts
+const gltf = await loadThreeAsset(new GLTFLoader(), "/scene.glb", {
+  signal: abortController.signal,
+  onProgress: (event) => console.log(event.loaded),
+});
+```
+
+An abort signal does not interrupt a loader's network request. It rejects the returned promise immediately with `signal.reason`; if the loader later resolves, `disposeOnAbort` is called for the late asset. Cleanup failures are logged because the returned promise has already rejected. Normal result ownership and disposal remain with the caller.
+
+For accessible canvas use, provide `accessibility: { label, description, role, tabIndex }` and optionally `onKeyDown`. Trydro restores the canvas's original accessibility attributes on disposal. The label describes the canvas, not individual scene objects; keyboard navigation and meaningful scene descriptions remain application responsibilities.
+
+`setThreeInstanceTransform(instancedMesh, index, { position, rotation, scale })` starts from the instance's current matrix, changes only the supplied transform parts, calls `setMatrixAt`, and marks `instanceMatrix.needsUpdate`. Validate/update instance bounds yourself when the changed transforms make the existing bounds insufficient.
+
+The helper does not own the renderer or controls by default. Set `disposeRenderer: true` or `disposeControls: true` to opt in, and pass an explicit `resources` iterable for resources it should dispose on teardown. Repeated `dispose()` calls return the same promise, and resource disposal waits for the animation loop to stop. Text nodes, declarative DOM events, and constructor `args` are not provided; use catalogue factories for constructor arguments.
+
+### Offscreen canvas rendering
+
+Keep an HTML canvas and native controls in the page for accessibility and input, wire the controls to the same app actions as pointer callbacks, and only transfer the canvas when worker rendering is available:
+
+```html
+<button id="toggle-cube" type="button">Toggle cube</button>
+<div id="app" style="width: 100%; height: 20rem">
+  <canvas
+    style="display: block; width: 100%; height: 100%"
+    role="img"
+    aria-label="A 3D scene"
+  ></canvas>
+</div>
+```
+
+```js
+import { WebGLRenderer } from "three";
+import { createThreeCanvas } from "trydro";
+
+const container = document.querySelector("#app");
+const canvas = container.querySelector("canvas");
+const accessibility = {
+  label: "3D scene",
+  description: "A 3D scene with keyboard-accessible controls.",
+  role: "img",
+};
+canvas.setAttribute("role", accessibility.role);
+canvas.setAttribute("aria-label", accessibility.label);
+canvas.setAttribute("aria-description", accessibility.description);
+
+const supportsOffscreen =
+  typeof Worker !== "undefined" &&
+  typeof OffscreenCanvas !== "undefined" &&
+  typeof HTMLCanvasElement !== "undefined" &&
+  "transferControlToOffscreen" in HTMLCanvasElement.prototype;
+
+const startOnMainThread = async (targetCanvas) => {
+  const renderer = new WebGLRenderer({ canvas: targetCanvas });
+  try {
+    return await createThreeCanvas({
+      container,
+      renderer,
+      scene: createScene(),
+      camera: createCamera(),
+      accessibility,
+      disposeRenderer: true,
+    });
+  } catch (error) {
+    renderer.dispose();
+    throw error;
+  }
+};
+
+let disposeApp;
+if (!supportsOffscreen) {
+  const app = await startOnMainThread(canvas);
+  disposeApp = () => app.dispose();
+} else {
+  const worker = new Worker(new URL("./scene-worker.js", import.meta.url), {
+    type: "module",
+  });
+  const offscreen = canvas.transferControlToOffscreen();
+  const getSize = (dpr = window.devicePixelRatio || 1) => ({
+    width: Math.max(1, container.clientWidth),
+    height: Math.max(1, container.clientHeight),
+    pixelRatio: Math.min(dpr, 2),
+  });
+  let resizeObserver;
+  let resolutionQuery;
+  let observedDpr;
+  let ready = false;
+  let stopped = false;
+  let fallbackApp;
+  const forwardSize = () => {
+    if (stopped) return;
+    const dpr = window.devicePixelRatio || 1;
+    if (dpr !== observedDpr && typeof window.matchMedia === "function") {
+      // Rearm at the actual DPR, even when the value sent to the worker is capped.
+      resolutionQuery?.removeEventListener("change", forwardSize);
+      resolutionQuery = window.matchMedia(`(resolution: ${dpr}dppx)`);
+      resolutionQuery.addEventListener("change", forwardSize);
+      observedDpr = dpr;
+    }
+    worker.postMessage({ type: "resize", ...getSize(dpr) });
+  };
+  const stopWatchingSize = () => {
+    stopped = true;
+    resizeObserver?.disconnect();
+    window.removeEventListener("resize", forwardSize);
+    resolutionQuery?.removeEventListener("change", forwardSize);
+  };
+  const startFallback = () => {
+    if (stopped) return;
+    stopWatchingSize();
+    worker.terminate();
+    // A transferred canvas cannot be reused for a main-thread context.
+    const replacement = canvas.cloneNode(false);
+    canvas.replaceWith(replacement);
+    fallbackApp = startOnMainThread(replacement).catch((error) => {
+      console.error("Main-thread renderer fallback failed", error);
+    });
+  };
+  worker.addEventListener("message", ({ data }) => {
+    if (data.type === "error") startFallback();
+    else if (data.type === "ready" && !stopped) {
+      ready = true;
+      if (typeof ResizeObserver !== "undefined") {
+        resizeObserver = new ResizeObserver(forwardSize);
+        resizeObserver.observe(container);
+      }
+      window.addEventListener("resize", forwardSize);
+      forwardSize();
+    } else if (data.type === "disposed") worker.terminate();
+  });
+  worker.addEventListener("error", startFallback, { once: true });
+  worker.postMessage({ type: "init", canvas: offscreen, ...getSize() }, [
+    offscreen,
+  ]);
+
+  disposeApp = async () => {
+    if (fallbackApp) return (await fallbackApp)?.dispose();
+    if (stopped) return;
+    stopWatchingSize();
+    if (ready) worker.postMessage({ type: "dispose" });
+    else worker.terminate();
+  };
+}
+
+// Keep disposeApp and call it when the application is torn down.
+```
+
+In `scene-worker.js`, build the scene and camera in the worker, then pass the transferred canvas to the worker-side renderer:
+
+```js
+import { PerspectiveCamera, Scene, WebGLRenderer } from "three";
+import { createThreeOffscreen } from "trydro";
+
+let app;
+self.addEventListener("message", async ({ data }) => {
+  if (data.type === "init") {
+    try {
+      const { canvas, width, height, pixelRatio } = data;
+      const renderer = new WebGLRenderer({ canvas });
+      const scene = new Scene();
+      const camera = new PerspectiveCamera(45, width / height, 0.1, 100);
+      camera.position.z = 4;
+      app = await createThreeOffscreen({
+        canvas,
+        renderer,
+        scene,
+        camera,
+        width,
+        height,
+        pixelRatio,
+        renderMode: "demand",
+      });
+      self.postMessage({ type: "ready" });
+    } catch (error) {
+      self.postMessage({
+        type: "error",
+        message: error instanceof Error ? error.message : String(error),
+      });
+    }
+  } else if (app && data.type === "resize") {
+    app.resize(data.width, data.height, data.pixelRatio);
+  } else if (app && data.type === "invalidate") {
+    app.invalidate();
+  } else if (app && data.type === "dispose") {
+    await app.dispose();
+    self.postMessage({ type: "disposed" });
+  }
+});
+```
+
+The container and HTML canvas have their own CSS dimensions because the worker only sizes the drawing buffer. The page sends the current DPR at startup, capped at 2, and forwards changes even when the CSS dimensions stay the same. Demand mode renders after setup, when the size or capped DPR changes, and on `app.invalidate()`; the worker must provide `requestAnimationFrame`.
+
+The helper does not create the worker, forward messages or input events, manage controls, or add accessibility semantics. Call `await disposeApp()` during teardown so any pending main-thread fallback can finish and be disposed. On the worker path, teardown removes the sizing listeners and terminates an initializing worker or asks a ready worker to dispose before termination. If worker initialization fails after transfer, replace the HTML canvas before creating a main-thread renderer. The example opts into disposing the main-thread renderer; renderer and resource disposal remain opt-in via `disposeRenderer` and `resources`.
 
 ### Three.js integration details
 
