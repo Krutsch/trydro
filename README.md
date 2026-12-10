@@ -8,6 +8,10 @@ Trydro is ESM-only and includes TypeScript declarations. Its peers are `hydro-js
 
 To try a local checkout with Node.js 22 or newer, run `npm ci && npm pack` in the Trydro directory, then install the generated `trydro-*.tgz` from your app. For a registry release, use `npm install trydro hydro-js@~2.3.4 three@~0.187.0`.
 
+## Interactive demo: Perihelion
+
+[Try Perihelion on CodePen](https://codepen.io/editor/FabianK/pen/01a25f53-7723-7f84-9081-3829fe04ed06)
+
 ## Quick start
 
 Run this in a browser module with a bundler such as Vite:
